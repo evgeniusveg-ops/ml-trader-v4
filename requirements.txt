@@ -1,0 +1,7 @@
+# requirements.txt
+MetaTrader5
+pandas
+numpy
+scikit-learn
+lightgbm
+catboost

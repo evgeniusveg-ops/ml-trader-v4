@@ -1,0 +1,7 @@
+# .gitignore
+__pycache__/
+*.pyc
+logs/
+.env
+*.csv
+.ipynb_checkpoints/
