@@ -4,15 +4,15 @@
 
 build_features — единая функция признаков для обоих таймфреймов:
 z-score, RSI, ATR, тренд, телность бара и часовые синус/косинус.
-h1_confirmation — фильтр старшего таймфрейма для H4-сигналов.
+h1_confirmation — фильтр старшего таймфрейма для H4-сигналов:
+данные H1 загружаются ВЫЗЫВАЮЩЕЙ стороной (src/main.py, с ретраями),
+функция принимает готовый DataFrame признаков и только оценивает его.
 """
 
 import numpy as np
 import pandas as pd
 
-import MetaTrader5 as mt5
-
-from configs.tf_config import H1_BARS_TO_LOAD, H1_FAIL_OPEN, H1_MIN_BARS, H1_TREND_MIN
+from configs.tf_config import H1_FAIL_OPEN, H1_TREND_MIN
 
 
 def build_features(rates):
@@ -45,22 +45,18 @@ def build_features(rates):
     return df.reset_index(drop=True)
 
 
-def h1_confirmation(symbol, direction, atr):
+def h1_confirmation(df_h1, direction, atr):
     """
     Подтверждающий фильтр H1 для сигнала H4.
 
     Тренд H1 (trend_60 в ATR) должен быть сонаправлен сигналу с силой
     не меньше H1_TREND_MIN, плюс RSI H1 не в экстремуме против направления.
-    При нехватке данных H1 поведение задаёт H1_FAIL_OPEN (по умолчанию блокировка).
+    При пустых/битых признаках H1 поведение задаёт H1_FAIL_OPEN
+    (по умолчанию блокировка).
 
     Возвращает (ok: bool, причина: str).
     """
-    rates = mt5.copy_rates_from_pos(symbol, mt5.TIMEFRAME_H1, 1, H1_BARS_TO_LOAD)
-    if rates is None or len(rates) < H1_MIN_BARS:
-        return H1_FAIL_OPEN, "нет данных H1 (%s баров)" % (0 if rates is None else len(rates))
-
-    df_h1 = build_features(rates)
-    if df_h1.empty:
+    if df_h1 is None or len(df_h1) == 0:
         return H1_FAIL_OPEN, "признаки H1 пусты"
 
     last = df_h1.iloc[-1]

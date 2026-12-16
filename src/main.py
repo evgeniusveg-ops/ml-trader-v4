@@ -10,7 +10,7 @@ ML Meta-Labeling Bot v4 — точка входа.
   src/features.py       — признаки + H1-подтверждение
   src/events.py         — события и их персистенция
   src/model.py          — purged-обучение, калибровка, порог
-  src/risk_engine.py    — гварды, лот, валютная экспозиция
+  src.risk_engine.py    — гварды, лот, валютная экспозиция
   src/mt5_connector.py  — ордера и таймаут-закрытие
 
 ВАЖНО: параметры подгоняйте только walk-forward'ом на истории,
@@ -23,14 +23,16 @@ import time
 import warnings
 from datetime import datetime, timezone
 
+# Косметика: на части систем Windows joblib/loky не может посчитать число
+# физических ядер (нет wmic) и печатает предупреждение с трейсбеком.
+# Задаём значение явно ДО импорта joblib/loky — детекция не запускается вовсе.
+os.environ.setdefault("LOKY_MAX_CPU_COUNT", str(os.cpu_count() or 4))
+warnings.filterwarnings("ignore",
+                        message="Could not find the number of physical cores")
+
 import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-# Косметика: на части систем Windows joblib/loky не может посчитать число
-# физических ядер и печатает предупреждение — глушим только его.
-warnings.filterwarnings("ignore",
-                        message="Could not find the number of physical cores")
 
 import MetaTrader5 as mt5
 
@@ -76,19 +78,44 @@ def run_bot(tf_name):
               log_dir=cfg["log_dir"])
 
     try:
-        # Прогрев H1-истории: терминал скачивает её по запросу.
-        # Ждём до 5 минут, пока все символы отдадут достаточно баров.
+        # Прогрев H1: терминал синхронизирует часовые бары по запросу.
+        # До синхронизации сигналы по символу будут блокироваться "0 баров".
         if confirm_tf_name == "H1":
-            for _ in range(30):
-                ready = True
+            for sym in SYMBOLS:
+                try:
+                    mt5.symbol_select(sym, True)
+                except Exception:
+                    pass
+            h1_counts = {}
+            warm_ready = False
+            for attempt in range(1, 31):  # до 5 минут (30 x 10 c)
+                h1_counts = {}
                 for sym in SYMBOLS:
-                    r = copy_rates(sym, TF_MT5["H1"], 1, H1_BARS_TO_LOAD)
-                    if r is None or len(r) < H1_MIN_BARS:
-                        ready = False
-                        break
-                if ready:
+                    r = copy_rates(sym, TF_MT5["H1"], 0, H1_BARS_TO_LOAD)
+                    h1_counts[sym] = 0 if r is None else len(r)
+                missing = [s for s in SYMBOLS if h1_counts[s] < H1_MIN_BARS]
+                if not missing:
+                    warm_ready = True
                     break
+                if attempt == 1 or attempt % 6 == 0:
+                    log_event("SYSTEM", "WARMUP_H1",
+                              "Ждём синхронизацию H1 (попытка %d/30): %s"
+                              % (attempt,
+                                 ", ".join("%s=%d" % (s, h1_counts[s])
+                                           for s in SYMBOLS)),
+                              log_dir=cfg["log_dir"])
                 time.sleep(10)
+            status = ", ".join("%s=%d" % (s, h1_counts[s]) for s in SYMBOLS)
+            if warm_ready:
+                log_event("SYSTEM", "WARMUP_H1",
+                          "H1-история готова по всем символам: %s" % status,
+                          log_dir=cfg["log_dir"])
+            else:
+                log_event("SYSTEM", "WARMUP_H1",
+                          "H1 не готова за 5 минут, продолжаем: %s "
+                          "(сигналы по отстающим символам будут "
+                          "блокироваться до синхронизации)" % status,
+                          log_dir=cfg["log_dir"])
 
         while True:
             now_ts = datetime.now(timezone.utc).timestamp()
@@ -173,17 +200,27 @@ def run_bot(tf_name):
 
                     # --- H1-подтверждение (только в режиме H4) ---
                     if confirm_tf_name == "H1":
-                        h1_rates = copy_rates(sym, TF_MT5["H1"], 1, H1_BARS_TO_LOAD)
-                        if h1_rates is None or len(h1_rates) < H1_MIN_BARS:
+                        h1_rates = None
+                        for _try in range(3):  # ретраи на случай медленной синхронизации
+                            h1_rates = copy_rates(sym, TF_MT5["H1"], 1,
+                                                  H1_BARS_TO_LOAD)
+                            if h1_rates is not None \
+                                    and len(h1_rates) >= H1_MIN_BARS:
+                                break
+                            h1_rates = None
+                            time.sleep(10)
+                        if h1_rates is None:
                             if H1_FAIL_OPEN:
                                 confirm_reason = "мало данных H1 — фильтр пропущен"
                             else:
                                 log_event(sym, "SKIP_H1",
-                                          "мало данных H1 — сигнал заблокирован",
+                                          "мало данных H1 (3 попытки) — "
+                                          "сигнал заблокирован",
                                           log_dir=cfg["log_dir"])
                                 continue
                         else:
-                            ok, reason = h1_confirmation(build_features(h1_rates), sig, atr)
+                            ok, reason = h1_confirmation(build_features(h1_rates),
+                                                         sig, atr)
                             if not ok:
                                 log_event(sym, "SKIP_H1", reason,
                                           log_dir=cfg["log_dir"])
